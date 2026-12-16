@@ -1,64 +1,91 @@
-"""tests/test_pipeline.py — REFERENCE for Week 3 Lab Step 2.
-
-Two mocked unit tests. We mock the LLM boundary and verify behaviour of the
-wrappers above it.
-
-Works whether Settings.use_fake is True or False:
-  - test_ask_llm_calls_once   patches the OpenAI client create() call
-  - test_retry_three_times    patches ask_llm itself (what ask_llm_with_retry calls)
-
-Run with:
-    pytest tests/test_pipeline.py -v
-"""
+"""The pipeline's retry behaviour, with the model call replaced: no network, no key, no waiting."""
+import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
 import pytest
+from openai import APIConnectionError
+from pydantic import ValidationError
 
-from src.pipeline.fake_llm import FakeLLMError
+from src.pipeline import pipeline
+from src.pipeline.models import Answer, Question
+from src.pipeline.settings import Settings
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 2b — ask_llm calls the LLM exactly once and returns the right shape
-# ─────────────────────────────────────────────────────────────────────────────
-@pytest.mark.asyncio
-async def test_ask_llm_calls_fake_once():
-    """ask_llm should invoke the underlying LLM call exactly once per call."""
-    # Build a fake OpenAI chat-completion response shape
-    mock_choice = MagicMock()
-    mock_choice.message.content = "Mocked answer."
-    mock_response = MagicMock()
-    mock_response.choices = [mock_choice]
-
-    with patch(
-        "src.pipeline.pipeline._client.chat.completions.create",
-        AsyncMock(return_value=mock_response),
-    ) as m:
-        from src.pipeline.pipeline import ask_llm, Question
-        result = await ask_llm(Question(text="What is RAG?"))
-
-    assert m.call_count == 1
-    assert result.text == "Mocked answer."
+ANSWER = Answer(question="What is RAG?", text="A stand-in answer.", cost_usd=0.00002, latency_s=0.5)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# 2c — ask_llm_with_retry hits 3 times on persistent failure
-# ─────────────────────────────────────────────────────────────────────────────
-@pytest.mark.asyncio
-async def test_retry_three_times_on_failure():
-    """ask_llm_with_retry should attempt 3 times before giving up.
+def connection_error(msg: str) -> APIConnectionError:
+    """The error the OpenAI library raises when the network fails: one the pipeline retries."""
+    request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    return APIConnectionError(message=msg, request=request)
 
-    We mock ask_llm (the function ask_llm_with_retry calls) to always raise,
-    and mock asyncio.sleep so the test doesn't wait for real backoff delays.
-    """
-    with patch(
-        "src.pipeline.pipeline.ask_llm",
-        AsyncMock(side_effect=FakeLLMError("simulated")),
-    ) as m_call, patch(
-        "src.pipeline.pipeline.asyncio.sleep",
-        AsyncMock(),
-    ):
-        from src.pipeline.pipeline import ask_llm_with_retry, Question
-        with pytest.raises(FakeLLMError):
-            await ask_llm_with_retry(Question(text="What is RAG?"), tries=3)
 
-    assert m_call.call_count == 3
+async def test_retry_succeeds_after_two_failures():
+    # arrange: two failures, then an answer; the backoff waits are skipped
+    flaky = AsyncMock(side_effect=[connection_error("1"), connection_error("2"), ANSWER])
+    with patch.object(pipeline, "ask_llm", flaky), patch.object(pipeline.asyncio, "sleep", AsyncMock()), \
+            patch.object(pipeline, "log", MagicMock()):              # keep logs/pipeline.log for real runs
+        # act
+        ans = await pipeline.ask_llm_with_retry(Question(text="What is RAG?"))
+    # assert
+    assert ans.retries == 2
+    assert flaky.call_count == 3
+
+
+async def test_retry_gives_up_after_three_tries():
+    broken = AsyncMock(side_effect=connection_error("down"))
+    with patch.object(pipeline, "ask_llm", broken), patch.object(pipeline.asyncio, "sleep", AsyncMock()), \
+            patch.object(pipeline, "log", MagicMock()):
+        with pytest.raises(APIConnectionError):
+            await pipeline.ask_llm_with_retry(Question(text="What is RAG?"))
+    assert broken.call_count == 3
+
+
+# --- Week 4 --------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def quiet_log(monkeypatch):
+    """The tests below run the real ask_llm against a stand-in client: keep its log lines out of logs/pipeline.log."""
+    monkeypatch.setattr(pipeline, "log", MagicMock())
+
+def tool_reply(arguments: dict, tokens_in: int = 100, tokens_out: int = 50):
+    """The parts of an OpenAI tool-call response that ask_llm reads."""
+    call = SimpleNamespace(function=SimpleNamespace(name="answer_question", arguments=json.dumps(arguments)))
+    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call]))],
+                           usage=SimpleNamespace(prompt_tokens=tokens_in, completion_tokens=tokens_out))
+
+
+def fake_client(*replies):
+    create = AsyncMock(side_effect=list(replies))
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))), create
+
+
+async def test_ask_llm_reads_the_tool_call():
+    client, create = fake_client(tool_reply({"content": "RAG grounds answers.", "confidence": 0.8,
+                                             "sources": ["handbook#2"]}))
+    with patch.object(pipeline, "get_client", lambda: client):
+        ans = await pipeline.ask_llm(Question(text="What is RAG?"))
+    assert (ans.text, ans.confidence, ans.sources) == ("RAG grounds answers.", 0.8, ["handbook#2"])
+    assert ans.cost_usd == pytest.approx((100 * 0.15 + 50 * 0.60) / 1_000_000)
+    assert create.call_args.kwargs["tool_choice"]["function"]["name"] == "answer_question"
+
+
+async def test_a_confidence_out_of_range_is_retried():
+    client, create = fake_client(tool_reply({"content": "x", "confidence": 1.5, "sources": []}),
+                                 tool_reply({"content": "x", "confidence": 0.5, "sources": []}))
+    with patch.object(pipeline, "get_client", lambda: client), \
+         patch.object(pipeline.asyncio, "sleep", AsyncMock()):
+        ans = await pipeline.ask_llm_with_retry(Question(text="What is RAG?"))
+    assert (ans.confidence, ans.retries, create.call_count) == (0.5, 1, 2)
+
+
+def test_cost_uses_the_model_that_answered():
+    assert pipeline.cost_usd(1_000, 500, "gpt-4o-mini") == pytest.approx(0.00045)
+    assert pipeline.cost_usd(1_000, 500, "gpt-4o") == pytest.approx(0.0075)
+
+
+def test_a_model_without_a_price_is_refused():
+    with pytest.raises(ValidationError, match="no price"):
+        Settings(model="gpt-unknown")
 
